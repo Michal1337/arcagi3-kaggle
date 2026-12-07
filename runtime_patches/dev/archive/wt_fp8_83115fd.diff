@@ -1,0 +1,293 @@
+diff --git a/runtime_patches/apply.py b/runtime_patches/apply.py
+index 92575ec..bebacad 100644
+--- a/runtime_patches/apply.py
++++ b/runtime_patches/apply.py
+@@ -149,6 +149,288 @@ def apply_one(site: Path, patch: dict, revert: bool, check: bool) -> str:
+     return ("would be " if check else "") + verb
+ 
+ 
++# PATCHES entry for arcagi3 runtime_patches/apply.py: append PATCH to its PATCHES list.
++PATCH = {
++    "id": "arc3-sm120-fp8-gemm",
++    "default": False,  # opt in: RUNTIME_PATCHES=b12x-shared-workspace,arc3-sm120-fp8-gemm
++    "why": (
++        "The 96 FP8 W8A8 projections of a decode step (GDN in_proj_qkvz [16384, 2560] and "
++        "out_proj [2560, 6144], attention qkv_proj [13312, 2560] and o_proj [2560, 6144]) ran "
++        "cutlass_scaled_mm, whose SM120 M <= 64 config is a 64x64 tile with the full K per CTA "
++        "(40 CTAs for the output projections on 188 SMs). At M <= 64 they now run a Triton FP8 "
++        "GEMM planned per (M, N, K) on RTX PRO 6000 Max-Q, bit-identical to cutlass (SPLITS 1: "
++        "same K order, same epilogue). Decode-step emulation on the real weights at 1.93 GHz: "
++        "the 96 projections 2486 -> 2226 us at M=56 (-260 us), -295..-356 us at M=40..52, -239 "
++        "us at M=14. See arc3/scratch/fp8-dense-gemm."
++    ),
++    "file": "vllm/models/qwen4_exp/nvidia/arc3_sm120_gemm.py",
++    "edits": [
++        (
++            '''from vllm.platforms import current_platform
++''',
++            '''from vllm.platforms import current_platform
++from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
++    CutlassFP8ScaledMMLinearKernel,
++)
++''',
++        ),
++        (
++            '''def install_sm120_projections(decoder, vllm_config, prefix):
++    enabled = os.environ.get("VLLM_ARC3_SM120_GEMM", "1")
++''',
++            '''# ---- ARC3 SM120 FP8 W8A8 projections (arcagi3 runtime_patches: arc3-sm120-fp8-gemm) ----------
++# The compressed-tensors FP8 projections (FP8 E4M3 weight with a per-output-channel FP32 scale,
++# activation quantized per token by QuantFP8, BF16 out) run vLLM's cutlass_scaled_mm, whose SM120
++# config at M <= 64 puts one 64x64 tile with the full K on each CTA: 40 CTAs on 188 SMs for the
++# [2560, 6144] output projections, 1.36 / 1.1 waves for the [16384, 2560] / [13312, 2560] input
++# projections. At the decode row counts (M <= 64) these shapes run arc3_fp8_gemm below instead,
++# with the same math and the same epilogue, out = bf16(scale_a[m] * (scale_b[n] * acc)).
++# SPLITS == 1 plans accumulate over K in the same order as cutlass and are bit-identical to it.
++# SPLITS > 1 plans (one launch; the last split of a tile adds the fp32 partials in fixed order,
++# deterministic) differ from cutlass by 1 BF16 ulp on ~0.02% of the outputs.
++# Other shapes, M > 64, a bias or other scale layouts keep cutlass_scaled_mm.
++# Set VLLM_ARC3_SM120_FP8_GEMM=0 before server startup to keep cutlass for everything.
++
++# (N, K) -> ((max rows, (BLOCK_N, BLOCK_K, SPLITS, num_warps, num_stages, SWAP)), ...), ascending
++# rows; BLOCK_M is 16 / 32 / 64 for M <= 16 / 32 / 64.
++ARC3_FP8_PLANS = {
++    (16384, 2560): (
++        (16, (32, 128, 1, 4, 4, 1)),
++        (32, (128, 256, 1, 4, 3, 1)),
++        (64, (128, 128, 1, 4, 4, 1)),
++    ),
++    (13312, 2560): (
++        (16, (32, 128, 1, 4, 4, 1)),
++        (32, (128, 256, 1, 4, 3, 1)),
++        (64, (128, 128, 1, 4, 4, 1)),
++    ),
++    (2560, 6144): (
++        (16, (32, 512, 1, 2, 4, 0)),
++        (32, (32, 512, 1, 4, 4, 0)),
++        (64, (32, 512, 1, 4, 3, 0)),
++    ),
++}
++
++
++@triton.jit
++def arc3_fp8_gemm(
++    x,
++    w,
++    x_scale,
++    w_scale,
++    out,
++    partials,
++    counters,
++    M,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLITS: tl.constexpr,
++    SWAP: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_s = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++    K_PER: tl.constexpr = K // SPLITS
++    m_ok = rm < M
++    if SWAP:
++        # the weight tile is the MMA's A operand (BLOCK_N rows), x^T the B operand
++        x_ptrs = x + rm[None, :] * K + (pid_s * K_PER + rk)[:, None]
++        w_ptrs = w + rn[:, None] * K + (pid_s * K_PER + rk)[None, :]
++        acc_t = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
++        for _ in range(K_PER // BLOCK_K):
++            b = tl.load(w_ptrs)
++            a = tl.load(x_ptrs, mask=m_ok[None, :], other=0.0)
++            acc_t = tl.dot(b, a, acc_t)
++            x_ptrs += BLOCK_K
++            w_ptrs += BLOCK_K
++        acc = tl.trans(acc_t)
++    else:
++        x_ptrs = x + rm[:, None] * K + (pid_s * K_PER + rk)[None, :]
++        w_ptrs = w + rn[None, :] * K + (pid_s * K_PER + rk)[:, None]
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        for _ in range(K_PER // BLOCK_K):
++            a = tl.load(x_ptrs, mask=m_ok[:, None], other=0.0)
++            b = tl.load(w_ptrs)
++            acc = tl.dot(a, b, acc)
++            x_ptrs += BLOCK_K
++            w_ptrs += BLOCK_K
++    mask = m_ok[:, None] & (rn[None, :] < N)
++    offs = rm[:, None] * N + rn[None, :]
++    if SPLITS == 1:
++        sb = tl.load(w_scale + rn)
++        sa = tl.load(x_scale + rm, mask=m_ok, other=0.0)
++        res = sa[:, None] * (sb[None, :] * acc)
++        tl.store(out + offs, res.to(out.dtype.element_ty), mask=mask)
++    else:
++        tl.store(partials + pid_s * M * N + offs, acc, mask=mask)
++        tl.debug_barrier()
++        tile = pid_m * tl.num_programs(0) + pid_n
++        ticket = tl.atomic_add(counters + tile, 1, sem="acq_rel", scope="gpu")
++        if ticket == SPLITS - 1:
++            total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++            for s in tl.static_range(SPLITS):
++                total += tl.load(
++                    partials + s * M * N + offs, mask=mask, other=0.0, cache_modifier=".cg"
++                )
++            sb = tl.load(w_scale + rn)
++            sa = tl.load(x_scale + rm, mask=m_ok, other=0.0)
++            res = sa[:, None] * (sb[None, :] * total)
++            tl.store(out + offs, res.to(out.dtype.element_ty), mask=mask)
++            # re-arm the tile's counter for the next launch (CUDA graph replays)
++            tl.atomic_xchg(counters + tile, 0, sem="relaxed", scope="gpu")
++
++
++ARC3_FP8_COUNTERS: dict = {}
++
++
++def arc3_fp8_plan(rows: int, columns: int, inner: int):
++    for max_rows, plan in ARC3_FP8_PLANS.get((columns, inner), ()):
++        if rows <= max_rows:
++            return plan
++    return None
++
++
++def arc3_fp8_scaled_mm(
++    a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor
++) -> torch.Tensor:
++    """a [M, K] fp8 row-major, b [K, N] fp8 column-major (layer.weight), scale_a [M, 1] and
++    scale_b [N, 1] fp32; BF16 [M, N] out. Planned (M, N, K) only (see arc3_fp8_applies)."""
++    rows, inner = a.shape
++    columns = b.shape[1]
++    block_n, block_k, splits, num_warps, num_stages, swap = arc3_fp8_plan(rows, columns, inner)
++    block_m = 16 if rows <= 16 else 32 if rows <= 32 else 64
++    grid = (columns // block_n, splits, triton.cdiv(rows, block_m))
++    out = torch.empty((rows, columns), dtype=torch.bfloat16, device=a.device)
++    if splits == 1:
++        partials = counters = out
++    else:
++        partials = torch.empty((splits, rows, columns), dtype=torch.float32, device=a.device)
++        # zeroed once; every launch leaves them zeroed (the projections run one after another
++        # on the model's stream)
++        counters = ARC3_FP8_COUNTERS.get(a.device)
++        if counters is None:
++            counters = torch.zeros(4096, dtype=torch.int32, device=a.device)
++            ARC3_FP8_COUNTERS[a.device] = counters
++        assert grid[0] * grid[2] <= counters.numel()
++    arc3_fp8_gemm[grid](
++        a,
++        b.t(),
++        scale_a,
++        scale_b,
++        out,
++        partials,
++        counters,
++        rows,
++        columns,
++        inner,
++        block_m,
++        block_n,
++        block_k,
++        splits,
++        bool(swap),
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
++    return out
++
++
++def arc3_fp8_applies(a, b, out_dtype, scale_a, scale_b, bias) -> bool:
++    rows, inner = a.shape if a.dim() == 2 else (0, 0)
++    return (
++        bias is None
++        and out_dtype == torch.bfloat16
++        and a.dim() == 2
++        and rows > 0
++        and a.dtype == torch.float8_e4m3fn
++        and b.dtype == torch.float8_e4m3fn
++        and a.stride(1) == 1
++        and a.stride(0) == inner
++        and b.shape[0] == inner
++        and b.stride(0) == 1
++        and b.stride(1) == inner
++        and scale_a.dtype == torch.float32
++        and scale_b.dtype == torch.float32
++        and scale_a.numel() == rows
++        and scale_b.numel() == b.shape[1]
++        and scale_a.is_contiguous()
++        and scale_b.is_contiguous()
++        and arc3_fp8_plan(rows, b.shape[1], inner) is not None
++    )
++
++
++class Arc3Sm120Fp8ScaledMMKernel(CutlassFP8ScaledMMLinearKernel):
++    """CutlassFP8ScaledMMLinearKernel; the planned decode (M, N, K) run arc3_fp8_gemm."""
++
++    def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
++        if self.logical_output_size == B.shape[1] and arc3_fp8_applies(
++            A, B, out_dtype, As, Bs, bias
++        ):
++            # (the NVIDIA Qwen4Exp model runs eager + CUDA graphs, like Arc3Sm120LinearMethod)
++            output = arc3_fp8_scaled_mm(A, B, As, Bs)
++            return output.view(*output_shape[:-1], B.shape[1])
++        return super().apply_scaled_mm(
++            A=A,
++            B=B,
++            out_dtype=out_dtype,
++            As=As,
++            Bs=Bs,
++            bias=bias,
++            output_shape=output_shape,
++        )
++
++
++def install_sm120_fp8_projections(decoder, vllm_config, prefix):
++    enabled = os.environ.get("VLLM_ARC3_SM120_FP8_GEMM", "1")
++    if enabled not in ("0", "1"):
++        raise ValueError("VLLM_ARC3_SM120_FP8_GEMM must be 0 or 1")
++    parallel = vllm_config.parallel_config
++    if (
++        enabled == "0"
++        or envs.VLLM_BATCH_INVARIANT
++        or parallel.tensor_parallel_size != 1
++        or not current_platform.is_cuda()
++        or current_platform.get_device_capability() != (12, 0)
++    ):
++        return 0
++    installed = 0
++    for _, layer in decoder.named_modules():
++        kernel = getattr(getattr(layer, "scheme", None), "fp8_linear", None)
++        weight = getattr(layer, "weight", None)
++        if (
++            type(kernel) is not CutlassFP8ScaledMMLinearKernel
++            or weight is None
++            or weight.dim() != 2
++            # [N, K] here: process_weights_after_loading transposes it later
++            or tuple(weight.shape) not in ARC3_FP8_PLANS
++        ):
++            continue
++        kernel.__class__ = Arc3Sm120Fp8ScaledMMKernel
++        installed += 1
++    logger.info_once(
++        "ARC3 SM120 FP8 GEMM enabled for M <= 64 on %s; first decoder installs %d "
++        "projections; set VLLM_ARC3_SM120_FP8_GEMM=0 before startup for cutlass_scaled_mm",
++        ", ".join(f"{n}x{k}" for n, k in sorted(ARC3_FP8_PLANS)),
++        installed,
++    )
++    return installed
++
++
++def install_sm120_projections(decoder, vllm_config, prefix):
++    install_sm120_fp8_projections(decoder, vllm_config, prefix)
++    enabled = os.environ.get("VLLM_ARC3_SM120_GEMM", "1")
++''',
++        ),
++    ],
++}
++PATCHES.append(PATCH)
++
++
+ def main() -> None:
+     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+     check, revert_all = "--check" in sys.argv, "--revert" in sys.argv

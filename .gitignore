@@ -1,0 +1,31 @@
+# Competition data (re-download with scripts/download_data.sh)
+data/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Runs / outputs
+recordings/
+runs/
+outputs/
+logs.log
+*.log
+
+# Secrets
+.env
+kaggle.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Generated submission notebook
+submission/build/

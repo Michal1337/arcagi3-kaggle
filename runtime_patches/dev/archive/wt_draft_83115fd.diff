@@ -1,0 +1,365 @@
+diff --git a/cluster/lord_serve.sh b/cluster/lord_serve.sh
+index c0d7089..2a2ed3b 100755
+--- a/cluster/lord_serve.sh
++++ b/cluster/lord_serve.sh
+@@ -76,6 +76,9 @@ spec=()
+ if [ "$MTP" != 0 ]; then
+   cfg="{\"method\": \"mtp\", \"num_speculative_tokens\": $MTP"
+   [ "$DRAFT_VOCAB" = 1 ] && cfg="$cfg, \"use_local_argmax_reduction\": true"
++  # (A/B) MTP_INDEX_SHARE=1: the draft's QSA indexer selects on MTP step 0 only and steps 1+
++  # reuse its indices (vLLM's index_share_for_mtp_iteration; the hooks also fire at graph capture)
++  [ "${MTP_INDEX_SHARE:-0}" = 1 ] && cfg="$cfg, \"index_share_for_mtp_iteration\": true"
+   spec=(--speculative-config "$cfg}")
+ fi
+ # a decode step carries SEQS x (1 + MTP) tokens: capture up to that, rounded up to a multiple of 8
+diff --git a/runtime_patches/apply.py b/runtime_patches/apply.py
+index 92575ec..508528a 100644
+--- a/runtime_patches/apply.py
++++ b/runtime_patches/apply.py
+@@ -113,6 +113,346 @@ PATCHES = [
+         # Build the wrapper (and, for the first layer, the shared buffers) now, before
+         # the memory profile sizes the KV cache.
+         self._ensure_wrapper()
++''',
++            ),
++        ],
++    },
++    {
++        "id": "topk-verify",
++        "default": False,
++        "why": (
++            "MTP verification sweeps the whole 248k vocabulary of every logits row several "
++            "times (FP32 copy, temperature, the Qrita top-k/top-p kernel - one CTA per row, 56 "
++            "of 188 SMs -, the logsumexp statistics, the resample) although each agent request "
++            "cuts its distribution to top_k 20. When every request in the batch is greedy or "
++            "has top_k <= 64, and nothing else edits the logits (no logprobs, min_p 0, no "
++            "logit bias / penalties / bad words / thinking budget / custom processor, one-hot "
++            "drafts, no watermark / synthetic / block verification), one torch.topk(64) of the "
++            "raw logits and one small kernel per request do the same verification: "
++            "temperature, the exact-k cut and the top-p prefix over the candidates (ranked by "
++            "logit desc, token id asc - the ties rule of the Qrita kernel), the accept test "
++            "with the same uniform (tl_rand32(seed, pos)), the residual / bonus Gumbel draw "
++            "with the same per-token noise (murmur3(seed, pos, token id)). Same target "
++            "distribution; draws equal the dense path's except where float rounding of a "
++            "logsumexp or a top-p cumulative sum straddles a threshold. Other batches take "
++            "the dense path unchanged."
++        ),
++        "file": "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
++        "edits": [
++            (
++                '''from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
++    rejection_sample,
++)
++''',
++                '''from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
++    rejection_sample,
++)
++
++# --- arc3 runtime_patches: topk-verify ---------------------------------------------
++# When every request's target distribution is cut by a small top_k and nothing else
++# edits the logits, verification needs only each row's top candidates: one top-k of
++# the raw logits and one small kernel replace the FP32 copy, temperature, Qrita
++# top-k/top-p, logsumexp statistics and resample sweeps over the full vocabulary.
++# The accept test and the residual/bonus Gumbel draw use the dense kernels' RNG
++# streams (tl_rand32(seed, pos); murmur3(seed, pos, token id)).
++from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
++from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, tl_rand32
++from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
++from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
++
++# Candidates per row. Requests with top_k up to this take the top-k path; the room
++# above top_k holds the ties of the k-th value, so the exact-k cut can keep the
++# lowest ids of a tied boundary value, as the Qrita kernel does.
++ARC3_TOPK_CANDIDATES = 64
++
++
++@triton.jit
++def _arc3_topk_support(
++    cand_val_ptr,
++    cand_val_stride,
++    cand_id_ptr,
++    cand_id_stride,
++    row,
++    temp,
++    top_k,
++    top_p,
++    KC: tl.constexpr,
++):
++    # The candidates' temperature-scaled logits, token ids and keep mask: top-k,
++    # then top-p over the probabilities renormalized on the top-k. Rank order is
++    # (logit desc, token id asc): an exact-k cut, and the shortest prefix whose
++    # mass reaches top_p; ties at either boundary keep the lowest ids first.
++    offs = tl.arange(0, KC)
++    vals = tl.load(cand_val_ptr + row * cand_val_stride + offs).to(tl.float32)
++    ids = tl.load(cand_id_ptr + row * cand_id_stride + offs).to(tl.int64)
++    if temp != 0.0:
++        vals = vals / temp  # as _temperature_kernel
++    # before[i, j]: candidate j ranks ahead of candidate i
++    before = (vals[None, :] > vals[:, None]) | (
++        (vals[None, :] == vals[:, None]) & (ids[None, :] < ids[:, None])
++    )
++    rank = tl.sum(before.to(tl.int32), axis=1)
++    keep = (rank < top_k) & (vals > float("-inf"))
++    if top_p < 1.0:
++        vmax = tl.max(tl.where(keep, vals, float("-inf")), axis=0)
++        e = tl.where(keep, tl.exp(vals - vmax), 0.0)
++        prob = e / tl.sum(e, axis=0)
++        mass_before = tl.sum(tl.where(before, prob[None, :], 0.0), axis=1)
++        keep = keep & (mass_before < top_p)
++    return vals, ids, keep
++
++
++@triton.jit
++def _arc3_argmax_id(vals, ids):
++    # The lowest token id of the maximum (the dense kernels' tie rule).
++    vmax = tl.max(vals, axis=0)
++    return tl.min(tl.where(vals == vmax, ids, 1 << 62), axis=0)
++
++
++@triton.jit
++def _arc3_topk_rejection_kernel(
++    # [num_reqs, num_speculative_steps + 1]
++    sampled_ptr,
++    sampled_stride,
++    # [num_reqs]
++    num_sampled_ptr,
++    # [num_logits, KC]
++    cand_val_ptr,
++    cand_val_stride,
++    cand_id_ptr,
++    cand_id_stride,
++    # [num_logits]
++    draft_sampled_ptr,
++    # [num_reqs + 1]
++    cu_num_logits_ptr,
++    # [num_reqs]
++    idx_mapping_ptr,
++    # [max_num_reqs]
++    temp_ptr,
++    top_k_ptr,
++    top_p_ptr,
++    seed_ptr,
++    # [num_logits]
++    pos_ptr,
++    KC: tl.constexpr,
++    USE_FP64: tl.constexpr,
++):
++    req_idx = tl.program_id(0)
++    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
++    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
++    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
++    num_draft_tokens = end_idx - start_idx - 1
++    seed = tl.load(seed_ptr + req_state_idx)
++    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
++    top_k = tl.load(top_k_ptr + req_state_idx)
++    top_p = tl.load(top_p_ptr + req_state_idx).to(tl.float32)
++    is_greedy = temp == 0.0
++    offs = tl.arange(0, KC)
++
++    accepted_length = tl.zeros((), tl.int64)
++    verifying = True
++    for i in range(num_draft_tokens):
++        logit_idx = start_idx + i
++        draft_sampled = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
++        # -1: a placeholder draft, always rejected (as in _rejection_kernel)
++        is_valid_draft = draft_sampled >= 0
++        if not is_greedy:
++            verifying &= is_valid_draft
++        if verifying:
++            vals, ids, keep = _arc3_topk_support(
++                cand_val_ptr,
++                cand_val_stride,
++                cand_id_ptr,
++                cand_id_stride,
++                logit_idx,
++                temp,
++                top_k,
++                top_p,
++                KC,
++            )
++            if is_greedy:
++                target_argmax = _arc3_argmax_id(vals, ids)
++                accepted = (target_argmax == draft_sampled) & is_valid_draft
++                verifying = accepted
++                accepted_length += accepted
++                tl.store(
++                    sampled_ptr + req_idx * sampled_stride + i,
++                    tl.where(accepted, draft_sampled, target_argmax),
++                )
++            else:
++                # One-hot draft: accept with probability p(draft).
++                pos = tl.load(pos_ptr + logit_idx)
++                u = tl_rand32(seed, pos, includes_zero=False)
++                kept = tl.where(keep, vals, float("-inf"))
++                vmax = tl.max(kept, axis=0)
++                lse = vmax + tl.log(
++                    tl.sum(tl.where(keep, tl.exp(vals - vmax), 0.0), axis=0)
++                )
++                target_logit = tl.max(
++                    tl.where(ids == draft_sampled, kept, float("-inf")), axis=0
++                )
++                accepted = target_logit - lse > tl.log(u)
++                verifying = accepted
++                accepted_length += accepted
++                tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
++
++    # The rejected position's residual (the target without the rejected draft) or
++    # the bonus token, from the same Gumbel noise as _resample_kernel.
++    resample_idx = start_idx + accepted_length
++    is_bonus = accepted_length == num_draft_tokens
++    if is_bonus or not is_greedy:
++        vals, ids, keep = _arc3_topk_support(
++            cand_val_ptr,
++            cand_val_stride,
++            cand_id_ptr,
++            cand_id_stride,
++            resample_idx,
++            temp,
++            top_k,
++            top_p,
++            KC,
++        )
++        if is_greedy:
++            token = _arc3_argmax_id(vals, ids)
++        else:
++            rejected = tl.load(
++                draft_sampled_ptr + resample_idx + 1, mask=not is_bonus, other=-1
++            ).to(tl.int64)
++            keep = keep & (ids != rejected)
++            pos = tl.load(pos_ptr + resample_idx)
++            _, best = gumbel_noised_argmax(
++                tl.where(keep, vals, float("-inf")),
++                ids,
++                keep,
++                seed,
++                pos,
++                temp,
++                IS_DRAFTING=False,
++                USE_FP64=USE_FP64,
++                APPLY_TEMPERATURE=False,
++            )
++            token = tl.sum(tl.where(offs == best, ids, 0), axis=0)
++        tl.store(sampled_ptr + req_idx * sampled_stride + accepted_length, token)
++    tl.store(num_sampled_ptr + req_idx, (accepted_length + 1).to(tl.int32))
++
++
++def arc3_topk_rejection_sample(
++    # [num_logits, V]
++    target_logits: torch.Tensor,
++    # [num_logits]
++    draft_sampled: torch.Tensor,
++    # [num_reqs + 1]
++    cu_num_logits: torch.Tensor,
++    # [num_logits]
++    pos: torch.Tensor,
++    # [num_reqs]
++    idx_mapping: torch.Tensor,
++    # [max_num_reqs]
++    temperature: torch.Tensor,
++    top_k: torch.Tensor,
++    top_p: torch.Tensor,
++    seed: torch.Tensor,
++    num_speculative_steps: int,
++    use_fp64: bool = False,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """rejection_sample() (one-hot drafts) over each row's top candidates."""
++    num_reqs = cu_num_logits.shape[0] - 1
++    cand_val, cand_id = torch.topk(
++        target_logits, ARC3_TOPK_CANDIDATES, dim=-1, sorted=False
++    )
++    sampled = draft_sampled.new_empty(
++        num_reqs, num_speculative_steps + 1, dtype=torch.int64
++    )
++    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
++    _arc3_topk_rejection_kernel[(num_reqs,)](
++        sampled,
++        sampled.stride(0),
++        num_sampled,
++        cand_val,
++        cand_val.stride(0),
++        cand_id,
++        cand_id.stride(0),
++        draft_sampled,
++        cu_num_logits,
++        idx_mapping,
++        temperature,
++        top_k,
++        top_p,
++        seed,
++        pos,
++        KC=ARC3_TOPK_CANDIDATES,
++        USE_FP64=use_fp64,
++        num_warps=4,
++    )
++    return sampled, num_sampled
++
++
++def _arc3_topk_verify_eligible(
++    rs: "RejectionSampler",
++    draft_logits: torch.Tensor | None,
++    idx_mapping_np: np.ndarray,
++) -> bool:
++    """Whether the top-k path verifies this batch as the dense path would: one-hot
++    drafts, no watermark / synthetic / block verification, the stock sampler, no
++    logprobs, min_p 0, nothing editing the logits (the processors' and the thinking
++    budget's own skip tests), each request greedy or top_k <= the candidates."""
++    if (
++        draft_logits is not None
++        or rs.watermark_key is not None
++        or rs.synthetic_conditional_rates is not None
++        or rs.use_block_verification
++        or type(rs.sampler) is not Sampler
++    ):
++        return False
++    sampler = rs.sampler
++    states = sampler.sampling_states
++    if states.max_num_logprobs(idx_mapping_np) != NO_LOGPROBS:
++        return False
++    if np.any(states.min_p.np[idx_mapping_np] != 0.0):
++        return False
++    budget = sampler.thinking_budget_state
++    if budget.enabled and np.any(budget.use_thinking_budget[idx_mapping_np]):
++        return False
++    for processor in sampler.logits_processors:
++        if isinstance(processor, LogitBiasState):
++            if np.any(processor.use_logit_bias[idx_mapping_np]):
++                return False
++        elif isinstance(processor, PenaltiesState):
++            if np.any(processor.use_penalty[idx_mapping_np]):
++                return False
++        elif isinstance(processor, BadWordsState):
++            if np.any(processor.num_bad_words.np[idx_mapping_np] > 0):
++                return False
++        else:
++            return False  # a custom processor
++    greedy = states.temperature.np[idx_mapping_np] == 0.0
++    small_k = states.top_k.np[idx_mapping_np] <= ARC3_TOPK_CANDIDATES
++    return bool(np.all(greedy | small_k))
++''',
++            ),
++            (
++                '''    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        processed_logits = self.sampler.apply_sampling_params(
++''',
++                '''    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        if _arc3_topk_verify_eligible(self, draft_logits, idx_mapping_np):
++            states = self.sampler.sampling_states
++            sampled, num_sampled = arc3_topk_rejection_sample(
++                logits,
++                draft_sampled,
++                cu_num_logits,
++                pos,
++                idx_mapping,
++                states.temperature.gpu,
++                states.top_k.gpu,
++                states.top_p.gpu,
++                states.seeds.gpu,
++                self.num_speculative_steps,
++                use_fp64=self.sampler.use_fp64_gumbel,
++            )
++            # (no logprobs on this path: the raw logits stand in for the processed)
++            return logits, sampled, num_sampled
++        processed_logits = self.sampler.apply_sampling_params(
+ ''',
+             ),
+         ],

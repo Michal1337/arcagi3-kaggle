@@ -1,0 +1,53 @@
+{
+ "out": "/home/user/arc3/prune/masks/s3_t9216.json",
+ "runs": [
+  "/home/user/arc3/prune/stats/rstats_s2_g0",
+  "/home/user/arc3/prune/stats/rstats_s2_g1"
+ ],
+ "prev": "/home/user/arc3/prune/masks/s2_t6144.json",
+ "by": "mass",
+ "uniform": null,
+ "total": 3072,
+ "new_experts": 3072,
+ "pruned_experts": 9216,
+ "new_per_layer": {
+  "min": 32,
+  "median": 64,
+  "max": 96,
+  "distinct": [
+   32,
+   64,
+   96
+  ]
+ },
+ "pruned_per_layer_distinct": [
+  96,
+  128,
+  160,
+  192,
+  224,
+  256,
+  288
+ ],
+ "kv_freed_gib_total": 22.08,
+ "kv_tokens_total": 2094081,
+ "kv_tokens_new": 698027,
+ "guard": {
+  "top1_share": 0.0,
+  "strong_share": 0.0,
+  "min_picks": 50,
+  "games_used": 0,
+  "protected_total": 0,
+  "kept_by_guard": 0
+ },
+ "in_sample": {
+  "routing_share": 0.03123506219006705,
+  "mass_share": 0.025929901518198076,
+  "worst_layer_mass_share": 0.03996746323016446
+ },
+ "cross_run": {
+  "routing_share": 0.03168368486333452,
+  "mass_share": 0.026387826760121913,
+  "worst_layer_mass_share": 0.041797985835389684
+ }
+}
